@@ -1,38 +1,23 @@
-import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { pipeline } from 'stream/promises';
 
-import core from '@actions/core';
-import io from '@actions/io';
-import * as tc from '@actions/tool-cache';
+import * as core from '@actions/core';
+import * as exec from '@actions/exec';
+import * as io from '@actions/io';
 import { Octokit } from '@octokit/rest';
 
-/**
- * Get the GitHub platform architecture name
- * @param {string} arch - https://nodejs.org/api/os.html#os_os_arch
- * @returns {string}
- */
-function mapArch(arch) {
-  const mappings = {
-    x32: '386',
-    x64: 'amd64',
-  };
-  return mappings[arch] || arch;
-}
+import { BIN_SUFFIX, CLI_PATH_ENV } from '../wrapper/lib/tflint-protocol.js';
 
-/**
- * Get the GitHub OS name
- * @param {string} osPlatform - https://nodejs.org/api/os.html#os_os_platform
- * @returns {string}
- */
-function mapOS(osPlatform) {
-  const mappings = {
-    win32: 'windows',
-  };
-  return mappings[osPlatform] || osPlatform;
-}
+import restoreCache from './cache-restore.js';
+import { installCLI } from './installer.js';
+import {
+  mapArch,
+  mapOS,
+  normalizeVersion,
+  resolveReleaseTarget,
+  resolveRequestedVersion,
+} from './release-target.js';
 
 function getOctokit() {
   return new Octokit({
@@ -40,61 +25,64 @@ function getOctokit() {
   });
 }
 
-async function getTFLintVersion(inputVersion) {
-  if (!inputVersion || inputVersion === 'latest') {
-    core.debug('Requesting for [latest] version ...');
-    const octokit = getOctokit();
-    const response = await octokit.repos.getLatestRelease({
-      owner: 'terraform-linters',
-      repo: 'tflint',
+async function fetchLatestReleaseName() {
+  const octokit = getOctokit();
+  const response = await octokit.repos.getLatestRelease({
+    owner: 'terraform-linters',
+    repo: 'tflint',
+  });
+  core.debug(`... version resolved to [${response.data.name}]`);
+  return response.data.name;
+}
+
+async function getInstalledVersion() {
+  try {
+    let stdout = '';
+    await exec.exec('tflint', ['--version'], {
+      listeners: {
+        stdout: (data) => {
+          stdout += data.toString();
+        },
+      },
     });
-    core.debug(`... version resolved to [${response.data.name}]`);
-    return response.data.name;
-  }
 
-  return inputVersion;
-}
-
-async function fileSHA256(filePath) {
-  const hash = crypto.createHash('sha256');
-  const fileStream = fs.createReadStream(filePath); // eslint-disable-line security/detect-non-literal-fs-filename
-
-  await pipeline(fileStream, hash);
-  return hash.digest('hex');
-}
-
-async function downloadCLI(url, checksums) {
-  core.debug(`Downloading tflint CLI from ${url}`);
-  const pathToCLIZip = await tc.downloadTool(url);
-
-  if (checksums.length > 0) {
-    core.debug('Verifying checksum of downloaded file');
-
-    const checksum = await fileSHA256(pathToCLIZip);
-
-    if (!checksums.includes(checksum)) {
-      throw new Error(
-        `Mismatched checksum: expected one of ${checksums.join(', ')}, but got ${checksum}`,
-      );
+    const firstLine = stdout.split('\n')[0];
+    const match = firstLine.match(/TFLint version (.+)/);
+    if (match) {
+      const installedVersion = match[1];
+      core.setOutput('tflint-version', installedVersion);
+    } else {
+      core.warning('Unable to parse tflint version from output');
     }
-
-    core.debug('SHA256 hash verified successfully');
+  } catch (error) {
+    core.warning(`Failed to get tflint version: ${error.message}`);
   }
+}
 
-  core.debug('Extracting tflint CLI zip file');
-  const pathToCLI = await tc.extractZip(pathToCLIZip);
-  core.debug(`tflint CLI path is ${pathToCLI}.`);
-
-  if (!pathToCLIZip || !pathToCLI) {
-    throw new Error(`Unable to download tflint from ${url}`);
-  }
-
-  return pathToCLI;
+/**
+ * Read the requested TFLint version from the action inputs. The version-file
+ * parsing and input-precedence rules live in `resolveRequestedVersion`
+ * (release-target.js) so they can be unit tested; this wrapper only supplies
+ * the Actions-runtime concerns (inputs, path resolution, filesystem, logging).
+ * @returns {string} - The requested version ("latest", empty, or explicit/file)
+ */
+function getRequestedVersion() {
+  return resolveRequestedVersion({
+    inputVersion: core.getInput('tflint_version'),
+    versionFile: core.getInput('tflint_version_file'),
+    // The path comes from a trusted workflow input, not from untrusted runtime data.
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
+    fileExists: (file) => fs.existsSync(path.resolve(file)),
+    // eslint-disable-next-line security/detect-non-literal-fs-filename
+    readFile: (file) => fs.readFileSync(path.resolve(file), 'utf8'),
+    warn: core.warning,
+    info: core.info,
+  });
 }
 
 async function installWrapper(pathToCLI) {
   // Move the original tflint binary to a new location
-  await io.mv(path.join(pathToCLI, 'tflint'), path.join(pathToCLI, 'tflint-bin'));
+  await io.mv(path.join(pathToCLI, 'tflint'), path.join(pathToCLI, BIN_SUFFIX));
 
   // Copy the wrapper script to the tflint binary location
   await io.cp(
@@ -108,31 +96,46 @@ async function installWrapper(pathToCLI) {
     path.join(pathToCLI, 'package.json'),
   );
 
-  core.exportVariable('TFLINT_CLI_PATH', pathToCLI);
+  core.exportVariable(CLI_PATH_ENV, pathToCLI);
 }
 
 async function run() {
   try {
-    const inputVersion = core.getInput('tflint_version');
+    await restoreCache();
+
+    const inputVersion = getRequestedVersion();
     const checksums = core.getMultilineInput('checksums');
     const wrapper = core.getInput('tflint_wrapper') === 'true';
-    const version = await getTFLintVersion(inputVersion);
     const platform = mapOS(os.platform());
     const arch = mapArch(os.arch());
+    const { version, downloadUrl } = await resolveReleaseTarget({
+      inputVersion,
+      platform,
+      arch,
+      fetchLatestReleaseName,
+    });
 
     core.debug(`Getting download URL for tflint version ${version}: ${platform} ${arch}`);
-    const url = `https://github.com/terraform-linters/tflint/releases/download/${version}/tflint_${platform}_${arch}.zip`;
 
-    const pathToCLI = await downloadCLI(url, checksums);
-
-    if (wrapper) {
-      await installWrapper(pathToCLI);
-    }
+    const pathToCLI = await installCLI({
+      url: downloadUrl,
+      checksums,
+      version,
+      cacheVersion: normalizeVersion(version),
+      arch,
+    });
 
     core.addPath(pathToCLI);
 
     const matchersPath = path.join(__dirname, '..', '.github', 'matchers.json');
     core.info(`##[add-matcher]${matchersPath}`);
+
+    await getInstalledVersion();
+
+    // Must happen after version detection and caching, which depend on the real binary
+    if (wrapper) {
+      await installWrapper(pathToCLI);
+    }
 
     return version;
   } catch (ex) {

@@ -14,11 +14,32 @@ If version is `"latest"`, the action will get the latest version number using [O
 
 Default: `"latest"`
 
+### `tflint_version_file`
+
+Path to a file containing the TFLint version to install, so the version can live alongside your other tooling pins instead of being hardcoded in the workflow.
+
+Two formats are supported:
+
+- An [asdf](https://asdf-vm.com/) / [mise](https://mise.jdx.dev/) `.tool-versions` file — the version is read from its `tflint <version>` line (other tools in the file are ignored).
+- A plain version file whose entire contents are a single version (e.g. `0.52.0` or `v0.52.0`).
+
+The version may be written with or without a leading `v`.
+
+This input is used only when `tflint_version` is unset or `latest`. If `tflint_version` is set to an explicit version, it takes precedence and `tflint_version_file` is ignored.
+
+```yaml
+- uses: terraform-linters/setup-tflint@v6
+  with:
+    tflint_version_file: .tool-versions
+```
+
 ### `checksums`
 
 A newline-delimited list of valid checksums (SHA256 hashes) for the downloaded TFLint binary. When set, the action will verify that the binary matches one of these checksums before proceeding.
 
 This ensures that the downloaded binary for a given version is a known build. If your job runs in multiple operating systems or architectures, include appropriate checksums for all of them.
+
+Checksums apply to the downloaded release archive. When set, the action downloads TFLint on every run and does not use the runner's tool cache.
 
 **Note:** Checksums ensure _immutability_, but do not verify integrity. To prove that checksums come from a known build in TFLint's official repository, use [GitHub’s Artifact Attestations](https://github.com/terraform-linters/tflint?tab=readme-ov-file#github-cli-recommended) or [cosign](https://github.com/terraform-linters/tflint?tab=readme-ov-file#cosign).
 
@@ -36,6 +57,28 @@ GitHub Enterprise Server will make requests to github.com anonymously by default
 Installs a wrapper script to wrap subsequent calls to `tflint` and expose `stdout`, `stderr`, and `exitcode` outputs.
 
 Default: `"false"`
+
+### `cache`
+
+Enable caching of TFLint plugins. When enabled, the action will cache the plugin directory and restore it on subsequent runs based on the hash of your TFLint configuration file(s).
+
+The action may still download the TFLint executable on a plugin cache hit.
+
+Default: `"false"`
+
+### `tflint_config_path`
+
+Glob pattern for TFLint configuration file(s) used to generate the cache key. All matching files will be hashed together to determine cache validity. Supports glob patterns for monorepo setups.
+
+Default: `".tflint.hcl"`
+
+### `plugin_dir`
+
+Directory where TFLint plugins are installed. See [TFLint plugin configuration](https://github.com/terraform-linters/tflint/blob/master/docs/user-guide/config.md#plugin-directory) for details.
+
+Can also be set via `TFLINT_PLUGIN_DIR` environment variable.
+
+Default: `"~/.tflint.d/plugins"`
 
 ## Outputs
 
@@ -66,16 +109,12 @@ jobs:
     - uses: actions/checkout@v4
       name: Checkout source code
 
-    - uses: actions/cache@v4
-      name: Cache plugin dir
-      with:
-        path: ~/.tflint.d/plugins
-        key: ${{ matrix.os }}-tflint-${{ hashFiles('.tflint.hcl') }}
-
-    - uses: terraform-linters/setup-tflint@v4
+    - uses: terraform-linters/setup-tflint@v6
       name: Setup TFLint
       with:
         tflint_version: v0.52.0
+        cache: true
+
     - name: Show version
       run: tflint --version
 
@@ -92,11 +131,11 @@ jobs:
 ### Latest Release
 
 ```yaml
-- uses: terraform-linters/setup-tflint@v4
+- uses: terraform-linters/setup-tflint@v6
 ```
 or specify it explicitly as
 ```yaml
-- uses: terraform-linters/setup-tflint@v4
+- uses: terraform-linters/setup-tflint@v6
   with:
     tflint_version: latest
 ```
@@ -104,7 +143,7 @@ or specify it explicitly as
 ### Using Custom GitHub Token
 
 ```yaml
-- uses: terraform-linters/setup-tflint@v4
+- uses: terraform-linters/setup-tflint@v6
   with:
     github_token: ${{ secrets.MY_CUSTOM_GITHUB_TOKEN }}
 ```
@@ -112,7 +151,7 @@ or specify it explicitly as
 ### Loading Shared Configuration
 
 ```yaml
-- uses: terraform-linters/setup-tflint@v4
+- uses: terraform-linters/setup-tflint@v6
 - uses: terraform-linters/tflint-load-config-action@v1
   with:
     source-repo: me/tflint-config
@@ -122,16 +161,44 @@ or specify it explicitly as
 ### Wrapper
 
 ```yaml
-- uses: terraform-linters/setup-tflint@v4
+- uses: terraform-linters/setup-tflint@v6
   with:
     tflint_wrapper: true
 
 - id: tflint
   run: tflint -f compact
 
-- run: echo ${{ steps.tflint.outputs.stdout }}
-- run: echo ${{ steps.tflint.outputs.stderr }}
-- run: echo ${{ steps.tflint.outputs.exitcode }}
+- if: always()
+  run: echo ${{ steps.tflint.outputs.stdout }}
+```
+
+### Plugin Caching
+
+```yaml
+- uses: terraform-linters/setup-tflint@v6
+  with:
+    cache: true
+
+- run: tflint --init
+  env:
+    GITHUB_TOKEN: ${{ github.token }}
+
+- run: tflint -f compact
+```
+
+For monorepos with multiple TFLint configurations:
+
+```yaml
+- uses: terraform-linters/setup-tflint@v6
+  with:
+    cache: true
+    tflint_config_path: '**/.tflint.hcl'
+
+- run: tflint --init
+  env:
+    GITHUB_TOKEN: ${{ github.token }}
+
+- run: tflint -f compact
 ```
 
 ### Checks
@@ -142,8 +209,30 @@ This action supports [Problem Matchers](https://github.com/actions/toolkit/blob/
 
 ## Releasing
 
-To create a new version:
+`master` does not contain the built `dist/` bundle. The
+[`Release`](.github/workflows/release.yml) workflow builds it, tags it, and
+publishes the GitHub Release.
+
+Run the workflow from the Actions tab (or with `gh`). Pass an explicit version
+or an increment (`major`/`minor`/`patch`); an increment is computed from the
+latest release tag:
 
 ```sh
-npm version $inc && git push --follow-tags
+gh workflow run release.yml -f version=minor
+gh workflow run release.yml -f version=v6.4.0
 ```
+
+The workflow checks out `master`, sets `package.json` to the release version,
+runs `npm run build`, and commits the bump and `dist/` onto a build commit. It
+creates the release tag at that commit and publishes the release as the last
+step, so the tag is never moved afterward. This keeps the release
+[immutable](https://docs.github.com/en/actions/how-tos/create-and-publish-actions/using-immutable-releases-and-tags-to-manage-your-actions-releases):
+once published, GitHub locks the release tag to its commit.
+
+The bump and `dist/` live on the release tag, not on `master`. CI does not push
+to `master`, and an increment reads the latest release tag to compute the next
+version.
+
+The floating `vMAJOR` and `vMAJOR.MINOR` tags carry no release, so the workflow
+repoints them to the build commit after publishing. Consumers pinning `@v6` are
+unaffected.

@@ -6,15 +6,18 @@ on:
       - master
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    name: Build checks
+    name: Build
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-    - uses: actions/setup-node@cdca7365b2dadb8aad0a33bc7601856ffabcc48e # v4.3.0
-    - uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+    - uses: actions/checkout@v7.0.1
+    - uses: actions/setup-node@v7.1.0
+    - uses: actions/cache@v6.1.0
       with:
         path: ~/.npm
         key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
@@ -22,15 +25,24 @@ jobs:
           ${{ runner.os }}-node-
     - name: Install
       run: npm ci
-    - name: Build & Verify
-      run: npm run build && git diff --exit-code
+    - name: Build
+      run: npm run build
+    # Tar the bundle so the executable bit on the relocated wrapper survives.
+    # actions/upload-artifact does not preserve unix file permissions.
+    - name: Archive dist
+      run: tar -cf dist.tar dist
+    - name: Upload dist
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: dist
+        path: dist.tar
 
   lint:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-    - uses: actions/setup-node@cdca7365b2dadb8aad0a33bc7601856ffabcc48e # v4.3.0
-    - uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+    - uses: actions/checkout@v7.0.1
+    - uses: actions/setup-node@v7.1.0
+    - uses: actions/cache@v6.1.0
       with:
 
         path: ~/.npm
@@ -45,9 +57,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-    - uses: actions/setup-node@cdca7365b2dadb8aad0a33bc7601856ffabcc48e # v4.3.0
-    - uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # v4.2.2
+    - uses: actions/checkout@v7.0.1
+    - uses: actions/setup-node@v7.1.0
+    - uses: actions/cache@v6.1.0
       with:
         path: ~/.npm
         key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
@@ -62,6 +74,7 @@ jobs:
 
   integration:
     name: Integration test
+    needs: build
 
     strategy:
       matrix:
@@ -72,7 +85,8 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+    - uses: actions/checkout@v7.0.1
+    - uses: $/.github/actions/dist
     - name: Use Action
       uses: ./
       with:
@@ -82,14 +96,17 @@ jobs:
 
   integration-versions:
     name: 'Integration test: version (tflint_version: ${{ matrix.tflint_version }})'
+    needs: build
     runs-on: ubuntu-latest
     strategy:
       matrix:
         tflint_version: ['v0.24.1', latest]
 
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+    - uses: actions/checkout@v7.0.1
+    - uses: $/.github/actions/dist
     - name: Use Action
+      id: setup-tflint
       uses: ./
       with:
         tflint_version: ${{ matrix.tflint_version }}
@@ -102,13 +119,29 @@ jobs:
     - name: Validate
       if: matrix.tflint_version == 'latest'
       run: tflint -v
+    - name: Verify version output
+      run: |
+        if [[ "${{ matrix.tflint_version }}" == "latest" ]]; then
+          expected=$(gh api repos/terraform-linters/tflint/releases/latest --jq '.tag_name' | sed 's/^v//')
+        else
+          version='${{ matrix.tflint_version }}'
+          expected=${version:1}
+        fi
+        if [[ "${{ steps.setup-tflint.outputs.tflint-version }}" != "$expected" ]]; then
+          echo "Expected version output '$expected', got '${{ steps.setup-tflint.outputs.tflint-version }}'"
+          exit 1
+        fi
+      env:
+        GH_TOKEN: ${{ github.token }}
 
   integration-checksum:
     runs-on: ubuntu-latest
     name: 'Integration test: checksum'
+    needs: build
 
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/dist
       - name: Use Action
         uses: ./
         with:
@@ -119,15 +152,46 @@ jobs:
           checksums: bb0a3a6043ea1bcd221fc95d49bac831bb511eb31946ca6a4050983e9e584578
       - run: tflint -v
 
+  integration-version-file:
+    runs-on: ubuntu-latest
+    name: 'Integration test: version file'
+    needs: build
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/dist
+      - name: Write version file
+        run: |
+          cat > .tool-versions <<'EOF'
+          terraform 1.9.0
+          tflint 0.52.0
+          EOF
+      - name: Use Action
+        id: setup-tflint
+        uses: ./
+        with:
+          tflint_version_file: .tool-versions
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Validate
+        run: tflint -v | grep 0.52.0
+      - name: Verify version output
+        run: |
+          if [[ "${{ steps.setup-tflint.outputs.tflint-version }}" != "0.52.0" ]]; then
+            echo "Expected version output '0.52.0', got '${{ steps.setup-tflint.outputs.tflint-version }}'"
+            exit 1
+          fi
+
   integration-matchers:
     name: 'Integration test: matchers (tflint_version: ${{ matrix.tflint_version }})'
+    needs: build
     runs-on: ubuntu-latest
     strategy:
       matrix:
         tflint_version: ['v0.26.0', latest]
 
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+    - uses: actions/checkout@v7.0.1
+    - uses: $/.github/actions/dist
     - name: Use Action
       uses: ./
       with:
@@ -138,14 +202,17 @@ jobs:
 
   integration-wrapper:
     name: 'Integration test: wrapper (tflint_version: ${{ matrix.tflint_version }})'
+    needs: build
     runs-on: ubuntu-latest
     strategy:
       matrix:
         tflint_version: [ 'v0.26.0', latest ]
 
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/dist
       - name: Use Action
+        id: setup-tflint
         uses: ./
         with:
           tflint_version: ${{ matrix.tflint_version }}
@@ -162,3 +229,32 @@ jobs:
           else
             echo "TFLint Exit Code captured."
           fi
+      - name: Verify Version Output
+        run: |
+          if [[ -z "${{ steps.setup-tflint.outputs.tflint-version }}" ]]; then
+            echo "TFLint version output not captured."
+            exit 1
+          else
+            echo "TFLint version captured: ${{ steps.setup-tflint.outputs.tflint-version }}"
+          fi
+
+  integration-cache:
+    name: 'Integration test: cache'
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/dist
+      - name: Use Action
+        uses: ./
+        with:
+          cache: true
+          tflint_config_path: .github/workflows/fixtures/.tflint.hcl
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Init TFLint
+        run: tflint --init --config .github/workflows/fixtures/.tflint.hcl
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify plugin installed
+        run: test -d ~/.tflint.d/plugins
